@@ -30,7 +30,7 @@ class _BaseGFDL(BaseEstimator):
 
     def _initialize(self, X, input_skip=False):
         # input_skip: deeper layers also receive the raw input features
-        hidden_layer_sizes = np.asarray(self.hidden_layer_sizes)
+        hidden_layer_sizes = np.atleast_1d(self.hidden_layer_sizes)
         if hidden_layer_sizes.min() < 1:
             raise ValueError("hidden_layer_sizes must be > 0, "
                              f"got {hidden_layer_sizes}")
@@ -40,7 +40,7 @@ class _BaseGFDL(BaseEstimator):
         skip = self._N if input_skip else 0
         rng = self.get_generator(self.seed)
         self.W_ = [self._weight_mode(
-            self._N, hidden_layer_sizes[0], rng=self.get_generator(self.seed)
+            self._N, hidden_layer_sizes[0], rng=rng
         )]
         self.b_ = [self._weight_mode(1, hidden_layer_sizes[0], rng=rng).reshape(-1)]
         for prev, layer in pairwise(hidden_layer_sizes):
