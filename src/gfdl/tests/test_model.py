@@ -1,16 +1,17 @@
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+from scipy.special import logsumexp
 from sklearn.base import clone
 from sklearn.datasets import load_breast_cancer, load_digits, make_classification
 from sklearn.metrics import accuracy_score, roc_auc_score
 from sklearn.model_selection import StratifiedKFold, train_test_split
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import LabelBinarizer, OneHotEncoder, StandardScaler
 from sklearn.utils.estimator_checks import parametrize_with_checks
 from ucimlrepo import fetch_ucirepo
 
 from gfdl.activations import ACTIVATIONS
-from gfdl.model import EnsembleGFDLClassifier, GFDLClassifier
+from gfdl.model import GFDL, EnsembleGFDL, EnsembleGFDLClassifier, GFDLClassifier
 from gfdl.weights import WEIGHTS
 
 
@@ -89,8 +90,8 @@ def test_multilayer_math(weight_scheme, hidden_layer_size):
 
     model.fit(X, y)
 
-    enc = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
-    Y = enc.fit_transform(y.reshape(-1, 1))
+    enc = LabelBinarizer(sparse_output=False, neg_label=-1)
+    Y = enc.fit_transform(y)
 
     # collapsing weights and biases for representation as linear operation
     weights = [w.T for w in model.W_]
@@ -361,7 +362,7 @@ def test_soft_and_hard_can_differ(alpha):
 @pytest.mark.parametrize("Classifier", [GFDLClassifier, EnsembleGFDLClassifier])
 def test_invalid_activation_weight(Classifier):
     X = np.zeros((30, 4))
-    y = np.zeros((30,))
+    y = np.array([0, 1] * 15)
     invalid_act = Classifier(hidden_layer_sizes=100,
                              activation="bogus_activation",
                              weight_scheme="uniform")
@@ -383,7 +384,7 @@ def test_invalid_alpha(Classifier):
     # so we need to call fit() for error handling to kick in:
     # https://scikit-learn.org/stable/developers/develop.html#developing-scikit-learn-estimators
     X = np.zeros((30, 4))
-    y = np.zeros((30,))
+    y = np.array([0, 1] * 15)
     bad_est = Classifier(hidden_layer_sizes=100,
                              activation="identity",
                              weight_scheme="uniform",
@@ -392,6 +393,16 @@ def test_invalid_alpha(Classifier):
         bad_est.fit(X, y)
     with pytest.raises(ValueError, match=r"Negative reg\_alpha"):
         bad_est.partial_fit(X, y)
+
+
+@pytest.mark.parametrize("Classifier", [GFDLClassifier, EnsembleGFDLClassifier])
+def test_single_class_raises(Classifier):
+    X = np.zeros((30, 4))
+    y = np.zeros((30,))
+    with pytest.raises(ValueError, match="must contain more than 1 class"):
+        Classifier(hidden_layer_sizes=10).fit(X, y)
+    with pytest.raises(ValueError, match="must contain more than 1 class"):
+        Classifier(hidden_layer_sizes=10).partial_fit(X, y, classes=[0])
 
 
 @pytest.mark.parametrize("""hidden_layer_sizes,
@@ -899,3 +910,47 @@ def test_gh_136_classifiers_partial_fit(hidden_layer_sizes, classifier):
     preds = clf.predict(X[:5])
     assert preds.shape == (5,)
     assert clf.hidden_layer_sizes == hidden_layer_sizes
+
+
+@pytest.mark.parametrize("n_classes", [2, 3])
+def test_predict_proba_matches_onehot_encoding(n_classes):
+    X, y = make_classification(
+        n_classes=n_classes,
+        n_clusters_per_class=1,
+        random_state=0,
+    )
+
+    clf = GFDLClassifier(hidden_layer_sizes=(8, 8), seed=42)
+    clf.fit(X, y)
+
+    # fit the real base regressor GFDLClassifier wraps, with the same random
+    # features (same seed), directly against a plain {0, 1} one-hot target
+    Y_onehot = OneHotEncoder(sparse_output=False).fit_transform(y.reshape(-1, 1))
+    reg = GFDL(hidden_layer_sizes=(8, 8), seed=42)
+    reg.fit(X, Y_onehot)
+    raw = reg.predict(X)
+    expected = np.exp(raw - logsumexp(raw, axis=1, keepdims=True))
+
+    np.testing.assert_allclose(clf.predict_proba(X), expected, atol=1e-8)
+
+
+@pytest.mark.parametrize("n_classes", [2, 3])
+def test_ensemble_predict_proba_matches_onehot_encoding(n_classes):
+    X, y = make_classification(
+        n_classes=n_classes,
+        n_clusters_per_class=1,
+        random_state=0,
+    )
+
+    clf = EnsembleGFDLClassifier(hidden_layer_sizes=(8, 8), seed=42)
+    clf.fit(X, y)
+
+    Y_onehot = OneHotEncoder(sparse_output=False).fit_transform(y.reshape(-1, 1))
+    reg = EnsembleGFDL(hidden_layer_sizes=(8, 8), seed=42)
+    reg.fit(X, Y_onehot)
+    probs = [
+        np.exp(out - logsumexp(out, axis=1, keepdims=True)) for out in reg._forward(X)
+    ]
+    expected = np.mean(probs, axis=0)
+
+    np.testing.assert_allclose(clf.predict_proba(X), expected, atol=1e-8)
