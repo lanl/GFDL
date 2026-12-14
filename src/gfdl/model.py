@@ -15,7 +15,7 @@ from sklearn.base import (
     RegressorMixin,
 )
 from sklearn.linear_model import Ridge
-from sklearn.preprocessing import OneHotEncoder
+from sklearn.preprocessing import LabelBinarizer
 from sklearn.utils import column_or_1d
 from sklearn.utils.metaestimators import available_if
 from sklearn.utils.multiclass import check_classification_targets, unique_labels
@@ -379,9 +379,17 @@ class GFDLClassifier(ClassifierMixin, GFDL):
 
         # onehot y
         # (this is necessary for everything beyond binary classification)
-        self.enc_ = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
-        # shape: (n_samples, n_classes-1)
-        Y = self.enc_.fit_transform(Y.reshape(-1, 1))
+        self.enc_ = LabelBinarizer(sparse_output=False, neg_label=-1)
+        Y = self.enc_.fit_transform(Y)
+        self.classes_ = self.enc_.classes_
+
+        # Preserve two columns for binary classification
+        # LabelBinarizer only returns (n_samples, 1) in binary classification
+        if self.classes_.shape[0] == 2:
+            Y = np.hstack((-Y, Y))
+
+        if self.classes_.shape[0] < 2:
+            raise ValueError("y must contain more than 1 class")
 
         # call base fit method
         super().fit(X, Y)
@@ -445,16 +453,24 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         if not hasattr(self, "classes_"):
             if classes is None:
                 raise TypeError("Classes must not be None for first partial_fit call")
-            self.classes_ = classes
-            self.enc_ = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
-            self.enc_.fit(self.classes_.reshape(-1, 1))
+            self.classes_ = np.asarray(classes)
+            self.enc_ = LabelBinarizer(sparse_output=False, neg_label=-1)
+            self.enc_.fit(self.classes_)
+            self.classes_ = self.enc_.classes_
+            if self.classes_.shape[0] < 2:
+                raise ValueError("y must contain more than 1 class")
 
         if not set(unique_labels(Y)) <= set(self.classes_):
             raise ValueError(
                 f"Expected only labels in classes_ = {list(self.classes_)!r}, "
                 f"but got {unique_labels(Y)!r}."
             )
-        Y = self.enc_.transform(Y.reshape(-1, 1))
+        Y = self.enc_.transform(Y)
+
+        # Preserve two columns for binary classification
+        # LabelBinarizer only returns (n_samples, 1) in binary classification
+        if self.classes_.shape[0] == 2:
+            Y = np.hstack((-Y, Y))
 
         super().partial_fit(X, Y)
         return self
@@ -498,6 +514,7 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         check_is_fitted(self)
         X = validate_data(self, X, reset=False)
         out = super().predict(X)
+        out = out / (self.enc_.pos_label - self.enc_.neg_label)
         out = np.exp(out - logsumexp(out, axis=1, keepdims=True))
         return out
 
@@ -785,9 +802,18 @@ class EnsembleGFDLClassifier(ClassifierMixin, EnsembleGFDL):
 
         # onehot y
         # (this is necessary for everything beyond binary classification)
-        self.enc_ = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+        self.enc_ = LabelBinarizer(sparse_output=False, neg_label=-1)
         # shape: (n_samples, n_classes-1)
-        Y = self.enc_.fit_transform(Y.reshape(-1, 1))
+        Y = self.enc_.fit_transform(Y)
+        self.classes_ = self.enc_.classes_
+
+        # Preserve two columns for binary classification
+        # LabelBinarizer only returns (n_samples, 1) in binary classification
+        if self.classes_.shape[0] == 2:
+            Y = np.hstack((-Y, Y))
+
+        if self.classes_.shape[0] < 2:
+            raise ValueError("y must contain more than 1 class")
 
         # call base fit method
         super().fit(X, Y)
@@ -851,9 +877,12 @@ class EnsembleGFDLClassifier(ClassifierMixin, EnsembleGFDL):
         if not hasattr(self, "classes_"):
             if classes is None:
                 raise TypeError("Classes must not be None for first partial_fit call")
-            self.classes_ = classes
-            self.enc_ = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
-            self.enc_.fit(self.classes_.reshape(-1, 1))
+            self.classes_ = np.asarray(classes)
+            self.enc_ = LabelBinarizer(sparse_output=False, neg_label=-1)
+            self.enc_.fit(self.classes_)
+            self.classes_ = self.enc_.classes_
+            if self.classes_.shape[0] < 2:
+                raise ValueError("y must contain more than 1 class")
 
         if not set(np.unique(Y)) <= set(self.classes_):
             raise ValueError(
@@ -861,7 +890,12 @@ class EnsembleGFDLClassifier(ClassifierMixin, EnsembleGFDL):
                 f"but got {unique_labels(Y)!r}."
             )
 
-        Y = self.enc_.transform(Y.reshape(-1, 1))
+        Y = self.enc_.transform(Y)
+
+        # Preserve two columns for binary classification
+        # LabelBinarizer only returns (n_samples, 1) in binary classification
+        if self.classes_.shape[0] == 2:
+            Y = np.hstack((-Y, Y))
 
         # call base fit method
         super().partial_fit(X, Y)
@@ -896,8 +930,10 @@ class EnsembleGFDLClassifier(ClassifierMixin, EnsembleGFDL):
 
         outs = self._forward(X)
         probs = []
+        span = self.enc_.pos_label - self.enc_.neg_label
 
         for out in outs:
+            out = out / span
             p = np.exp(out - logsumexp(out, axis=1, keepdims=True))
             probs.append(p)
 
