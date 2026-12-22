@@ -302,14 +302,6 @@ class GFDLClassifier(ClassifierMixin, GFDL):
       When ``rtol=None``, the array API standard default for
       ``pinv`` is used.
 
-    use_lda : bool, default=False
-      When ``True`` and there are more than 2 classes, fit a
-      :class:`~sklearn.discriminant_analysis.LinearDiscriminantAnalysis`
-      on the design matrix instead of solving ridge/Moore-Penrose
-      regression against the one-hot encoded target. Has no effect for
-      binary classification. ``partial_fit`` is unsupported in this case,
-      since ``LinearDiscriminantAnalysis`` has no incremental fit API.
-
     Attributes
     ----------
     n_features_in_ : int
@@ -327,13 +319,7 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         bias term corresponding to layer i.
 
     coeff_ : ndarray of shape (n_features_out, n_outputs)
-        Output weight matrix learned by fit method. Only set when
-        ``use_lda=False`` or ``len(classes_) <= 2``.
-
-    lda_ : LinearDiscriminantAnalysis
-        Fitted LDA model used to classify the design matrix. Only set when
-        ``use_lda=True`` and ``len(classes_) > 2``, in which case
-        ``partial_fit`` is unsupported.
+        Output weight matrix learned by fit method.
 
     See Also
     --------
@@ -361,8 +347,7 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         direct_links: bool = True,
         seed: int | None = None,
         reg_alpha: float | None = None,
-        rtol: float | None = None,
-        use_lda: bool = False
+        rtol: float | None = None
     ):
         super().__init__(hidden_layer_sizes=hidden_layer_sizes,
                        activation=activation,
@@ -371,7 +356,6 @@ class GFDLClassifier(ClassifierMixin, GFDL):
                        seed=seed,
                        reg_alpha=reg_alpha,
                        rtol=rtol)
-        self.use_lda = use_lda
 
     def fit(self, X, y):
         """
@@ -393,22 +377,6 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         # shape: (n_samples, n_features)
         X, Y = validate_data(self, X, y)
         self.classes_ = unique_labels(Y)
-
-        if self.use_lda and len(self.classes_) > 2:
-            # LinearDiscriminantAnalysis has no incremental fit API, so this
-            # path is only reachable via fit(), not partial_fit().
-            self._initialize(X)
-            Hs = []
-            H_prev = X
-            for w, b in zip(self.W_, self.b_, strict=False):
-                Z = H_prev @ w.T + b
-                H_prev = self._activation_fn(Z)
-                Hs.append(H_prev)
-            if self.direct_links:
-                Hs.append(X)
-            D = np.hstack(Hs)
-            self.lda_ = LinearDiscriminantAnalysis().fit(D, Y)
-            return self
 
         # onehot y
         # (this is necessary for everything beyond binary classification)
@@ -482,13 +450,6 @@ class GFDLClassifier(ClassifierMixin, GFDL):
             self.enc_ = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
             self.enc_.fit(self.classes_.reshape(-1, 1))
 
-        if self.use_lda and len(self.classes_) > 2:
-            raise NotImplementedError(
-                "partial_fit does not support use_lda=True with more than "
-                "2 classes; LinearDiscriminantAnalysis has no incremental "
-                "fit API"
-            )
-
         if not set(unique_labels(Y)) <= set(self.classes_):
             raise ValueError(
                 f"Expected only labels in classes_ = {list(self.classes_)!r}, "
@@ -515,17 +476,6 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         """
         check_is_fitted(self)
         X = validate_data(self, X, reset=False)
-        if hasattr(self, "lda_"):
-            Hs = []
-            H_prev = X
-            for w, b in zip(self.W_, self.b_, strict=False):
-                Z = H_prev @ w.T + b
-                H_prev = self._activation_fn(Z)
-                Hs.append(H_prev)
-            if self.direct_links:
-                Hs.append(X)
-            D = np.hstack(Hs)
-            return self.lda_.predict(D)
         out = self.predict_proba(X)
         y_hat = self.classes_[np.argmax(out, axis=1)]
         return y_hat
@@ -548,17 +498,6 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         """
         check_is_fitted(self)
         X = validate_data(self, X, reset=False)
-        if hasattr(self, "lda_"):
-            Hs = []
-            H_prev = X
-            for w, b in zip(self.W_, self.b_, strict=False):
-                Z = H_prev @ w.T + b
-                H_prev = self._activation_fn(Z)
-                Hs.append(H_prev)
-            if self.direct_links:
-                Hs.append(X)
-            D = np.hstack(Hs)
-            return self.lda_.predict_proba(D)
         out = super().predict(X)
         out = np.exp(out - logsumexp(out, axis=1, keepdims=True))
         return out
@@ -1232,3 +1171,230 @@ class GFDLRegressor(RegressorMixin, MultiOutputMixin, GFDL):
         check_is_fitted(self)
         X = validate_data(self, X, reset=False)
         return super().predict(X)
+
+
+class GFDLDiscriminator(ClassifierMixin, _BaseGFDL):
+    """
+    Random vector functional link network classifier using linear
+    discriminant analysis.
+
+    This model builds the same random-feature design matrix as
+    :class:`GFDLClassifier`, but fits a
+    :class:`~sklearn.discriminant_analysis.LinearDiscriminantAnalysis` on
+    it directly, rather than solving ridge/Moore-Penrose regression against
+    a one-hot encoded target.
+
+    Parameters
+    ----------
+    hidden_layer_sizes : array-like of shape (n_layers,), default=(100,)
+        The ith element represents the number of neurons in the ith
+        hidden layer.
+
+    activation : str, default='identity'
+        Activation function for the hidden layers.
+
+        - 'identity', no-op activation, useful to implement linear bottleneck,
+          returns f(x) = x
+
+        - 'tanh': :func:`tanh <gfdl.activations.tanh>`.
+
+        - 'relu': :func:`relu <gfdl.activations.relu>`.
+
+        - 'sigmoid': :func:`sigmoid <gfdl.activations.sigmoid>`.
+
+        - 'softmax': :func:`softmax <gfdl.activations.softmax>`.
+
+        - 'softmin': :func:`softmin <gfdl.activations.softmin>`.
+
+        - 'log_sigmoid': :func:`log_sigmoid <gfdl.activations.log_sigmoid>`.
+
+        - 'log_softmax': :func:`log_softmax <gfdl.activations.log_softmax>`.
+
+    weight_scheme : str, default='uniform'
+        Distribution used to initialize the random hidden-layer weights.
+
+        The initialization functions generate weight matrices of shape
+        (n_hidden_units, n_features), where values are drawn
+        according to the selected scheme.
+
+        - 'zeros': set weights to zeros (:func:`zeros <gfdl.weights.zeros>`).
+
+        - 'range': set weights to normalized np.arange
+          (:func:`range <gfdl.weights.range>`).
+
+        - 'uniform': uniform distribution (:func:`uniform <gfdl.weights.uniform>`).
+
+        - 'he_uniform': He uniform distribution
+          (:func:`he_uniform <gfdl.weights.he_uniform>`).
+
+        - 'lecun_uniform': Lecun uniform distribution
+          (:func:`lecun_uniform <gfdl.weights.lecun_uniform>`).
+
+        - 'glorot_uniform': Glorot uniform distribution
+          (:func:`glorot_uniform <gfdl.weights.glorot_uniform>`).
+
+        - 'normal': Normal distribution (:func:`normal <gfdl.weights.normal>`).
+
+        - 'he_normal': He normal distribution
+          (:func:`he_normal <gfdl.weights.he_normal>`).
+
+        - 'lecun_normal': Lecun normal distribution
+          (:func:`lecun_normal <gfdl.weights.lecun_normal>`).
+
+        - 'glorot_normal': Glorot normal distribution
+          (:func:`glorot_normal <gfdl.weights.glorot_normal>`).
+
+    direct_links : bool, default=True
+        Whether to connect input layer to output nodes.
+        When set to False, only the hidden-layer activations are used, corresponding
+        to the Extreme Learning Machine (ELM) architecture.
+
+    seed : int, RandomState instance, default=None
+        Determines random number generation for weights and bias
+        initialization.
+        Pass an int for reproducible results across multiple function calls.
+        See :term:`Glossary <random_state>`.
+
+    Attributes
+    ----------
+    n_features_in_ : int
+        Number of features seen during :term:`fit`.
+
+    classes_ : ndarray or list of ndarray of shape (n_classes,)
+        Class labels for each output.
+
+    W_ : list of ndarray of shape (n_layers,)
+        Weight matrices of the hidden layers. The ith element in the list represents the
+        weight matrix corresponding to layer i.
+
+    b_ : list of ndarray of shape (n_layers,)
+        Bias vectors of the hidden layers. The ith element in the list represents the
+        bias term corresponding to layer i.
+
+    lda_ : LinearDiscriminantAnalysis
+        Fitted LDA model used to classify the design matrix.
+
+    See Also
+    --------
+    GFDLClassifier : Classifier variant using ridge/Moore-Penrose regression.
+
+    Examples
+    --------
+    >>> from gfdl.model import GFDLDiscriminator
+    >>> from sklearn.datasets import make_classification
+    >>> from sklearn.model_selection import train_test_split
+    >>> X, y = make_classification(n_samples=100, n_classes=3,
+    ...                            n_informative=6, random_state=1)
+    >>> X_train, X_test, y_train, y_test = train_test_split(X, y, stratify=y,
+    ...                                                     random_state=1)
+    >>> clf = GFDLDiscriminator(seed=1).fit(X_train, y_train)
+    >>> clf.predict(X_test[:5, :])
+    array([2, 0, 1, 0, 1])
+    """
+    def __init__(
+        self,
+        hidden_layer_sizes: np.typing.ArrayLike = (100,),
+        activation: str = "identity",
+        weight_scheme: str = "uniform",
+        direct_links: bool = True,
+        seed: int | None = None,
+    ):
+        self.hidden_layer_sizes = hidden_layer_sizes
+        self.activation = activation
+        self.weight_scheme = weight_scheme
+        self.direct_links = direct_links
+        self.seed = seed
+
+    def get_generator(self, seed):
+        return np.random.default_rng(seed)
+
+    def fit(self, X, y):
+        """
+        Fit a linear discriminant analysis model on top of a gradient-free
+        random-feature design matrix built from the training set (X, y).
+
+        Parameters
+        ----------
+
+        X : array-like of shape (n_samples, n_features)
+          The training input samples.
+        y : array-like of shape (n_samples,) or (n_samples, n_outputs)
+          The target values (class labels).
+
+        Returns
+        -------
+        object
+          Fitted estimator.
+        """
+        X, Y = validate_data(self, X, y)
+        self.classes_ = unique_labels(Y)
+        self._initialize(X)
+
+        Hs = []
+        H_prev = X
+        for w, b in zip(self.W_, self.b_, strict=False):
+            Z = H_prev @ w.T + b
+            H_prev = self._activation_fn(Z)
+            Hs.append(H_prev)
+        if self.direct_links:
+            Hs.append(X)
+        D = np.hstack(Hs)
+
+        self.lda_ = LinearDiscriminantAnalysis().fit(D, Y)
+        return self
+
+    def predict(self, X):
+        """
+        Predict class for X.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+          The input samples.
+
+        Returns
+        -------
+        ndarray
+          The predicted classes, with shape (n_samples,) or (n_samples, n_outputs).
+        """
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False)
+        Hs = []
+        H_prev = X
+        for w, b in zip(self.W_, self.b_, strict=False):
+            Z = H_prev @ w.T + b
+            H_prev = self._activation_fn(Z)
+            Hs.append(H_prev)
+        if self.direct_links:
+            Hs.append(X)
+        D = np.hstack(Hs)
+        return self.lda_.predict(D)
+
+    def predict_proba(self, X):
+        """
+        Predict class probabilities for X.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+          The input samples.
+
+        Returns
+        -------
+        ndarray
+          The class probabilities of the input samples. The order of the classes
+          corresponds to that in the attribute ``classes_``. The ndarray should
+          have shape (n_samples, n_classes).
+        """
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False)
+        Hs = []
+        H_prev = X
+        for w, b in zip(self.W_, self.b_, strict=False):
+            Z = H_prev @ w.T + b
+            H_prev = self._activation_fn(Z)
+            Hs.append(H_prev)
+        if self.direct_links:
+            Hs.append(X)
+        D = np.hstack(Hs)
+        return self.lda_.predict_proba(D)
