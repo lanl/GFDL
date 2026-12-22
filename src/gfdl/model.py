@@ -14,6 +14,7 @@ from sklearn.base import (
     MultiOutputMixin,
     RegressorMixin,
 )
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.linear_model import Ridge
 from sklearn.preprocessing import OneHotEncoder
 from sklearn.utils import column_or_1d
@@ -301,6 +302,14 @@ class GFDLClassifier(ClassifierMixin, GFDL):
       When ``rtol=None``, the array API standard default for
       ``pinv`` is used.
 
+    use_lda : bool, default=False
+      When ``True`` and there are more than 2 classes, fit a
+      :class:`~sklearn.discriminant_analysis.LinearDiscriminantAnalysis`
+      on the design matrix instead of solving ridge/Moore-Penrose
+      regression against the one-hot encoded target. Has no effect for
+      binary classification. ``partial_fit`` is unsupported in this case,
+      since ``LinearDiscriminantAnalysis`` has no incremental fit API.
+
     Attributes
     ----------
     n_features_in_ : int
@@ -318,7 +327,13 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         bias term corresponding to layer i.
 
     coeff_ : ndarray of shape (n_features_out, n_outputs)
-        Output weight matrix learned by fit method.
+        Output weight matrix learned by fit method. Only set when
+        ``use_lda=False`` or ``len(classes_) <= 2``.
+
+    lda_ : LinearDiscriminantAnalysis
+        Fitted LDA model used to classify the design matrix. Only set when
+        ``use_lda=True`` and ``len(classes_) > 2``, in which case
+        ``partial_fit`` is unsupported.
 
     See Also
     --------
@@ -346,7 +361,8 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         direct_links: bool = True,
         seed: int | None = None,
         reg_alpha: float | None = None,
-        rtol: float | None = None
+        rtol: float | None = None,
+        use_lda: bool = False
     ):
         super().__init__(hidden_layer_sizes=hidden_layer_sizes,
                        activation=activation,
@@ -355,6 +371,7 @@ class GFDLClassifier(ClassifierMixin, GFDL):
                        seed=seed,
                        reg_alpha=reg_alpha,
                        rtol=rtol)
+        self.use_lda = use_lda
 
     def fit(self, X, y):
         """
@@ -376,6 +393,22 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         # shape: (n_samples, n_features)
         X, Y = validate_data(self, X, y)
         self.classes_ = unique_labels(Y)
+
+        if self.use_lda and len(self.classes_) > 2:
+            # LinearDiscriminantAnalysis has no incremental fit API, so this
+            # path is only reachable via fit(), not partial_fit().
+            self._initialize(X)
+            Hs = []
+            H_prev = X
+            for w, b in zip(self.W_, self.b_, strict=False):
+                Z = H_prev @ w.T + b
+                H_prev = self._activation_fn(Z)
+                Hs.append(H_prev)
+            if self.direct_links:
+                Hs.append(X)
+            D = np.hstack(Hs)
+            self.lda_ = LinearDiscriminantAnalysis().fit(D, Y)
+            return self
 
         # onehot y
         # (this is necessary for everything beyond binary classification)
@@ -449,6 +482,13 @@ class GFDLClassifier(ClassifierMixin, GFDL):
             self.enc_ = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
             self.enc_.fit(self.classes_.reshape(-1, 1))
 
+        if self.use_lda and len(self.classes_) > 2:
+            raise NotImplementedError(
+                "partial_fit does not support use_lda=True with more than "
+                "2 classes; LinearDiscriminantAnalysis has no incremental "
+                "fit API"
+            )
+
         if not set(unique_labels(Y)) <= set(self.classes_):
             raise ValueError(
                 f"Expected only labels in classes_ = {list(self.classes_)!r}, "
@@ -475,6 +515,17 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         """
         check_is_fitted(self)
         X = validate_data(self, X, reset=False)
+        if hasattr(self, "lda_"):
+            Hs = []
+            H_prev = X
+            for w, b in zip(self.W_, self.b_, strict=False):
+                Z = H_prev @ w.T + b
+                H_prev = self._activation_fn(Z)
+                Hs.append(H_prev)
+            if self.direct_links:
+                Hs.append(X)
+            D = np.hstack(Hs)
+            return self.lda_.predict(D)
         out = self.predict_proba(X)
         y_hat = self.classes_[np.argmax(out, axis=1)]
         return y_hat
@@ -497,6 +548,17 @@ class GFDLClassifier(ClassifierMixin, GFDL):
         """
         check_is_fitted(self)
         X = validate_data(self, X, reset=False)
+        if hasattr(self, "lda_"):
+            Hs = []
+            H_prev = X
+            for w, b in zip(self.W_, self.b_, strict=False):
+                Z = H_prev @ w.T + b
+                H_prev = self._activation_fn(Z)
+                Hs.append(H_prev)
+            if self.direct_links:
+                Hs.append(X)
+            D = np.hstack(Hs)
+            return self.lda_.predict_proba(D)
         out = super().predict(X)
         out = np.exp(out - logsumexp(out, axis=1, keepdims=True))
         return out
